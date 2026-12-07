@@ -1,0 +1,10 @@
+# editor / OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Command Code local config and learned preferences
+.commandcode/
+
+# nothing to install — kept in case tooling is added later
+node_modules/
