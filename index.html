@@ -69,7 +69,10 @@
           </div>
 
           <div class="field">
-            <label for="expCategory">Category</label>
+            <div class="field-head">
+              <label for="expCategory">Category</label>
+              <button type="button" class="field-action" id="manageCategories">Manage</button>
+            </div>
             <div class="select-wrap">
               <select class="control" id="expCategory"></select>
             </div>
@@ -183,6 +186,61 @@
 
   </main>
 </div>
+
+<dialog class="sheet" id="categoryDialog" aria-labelledby="categoryDialogTitle">
+  <div class="sheet-head">
+    <h2 id="categoryDialogTitle">Categories</h2>
+    <div class="sheet-tools">
+      <button type="button" class="sheet-add" id="showAddCategory" aria-label="Add a category" title="Add a category">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 3v10M3 8h10" />
+        </svg>
+      </button>
+      <button type="button" class="sheet-close" id="categoryDialogClose" aria-label="Close">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8" />
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <ul class="cat-list" id="categoryList" aria-label="Categories"></ul>
+
+  <form class="cat-add" id="categoryForm" novalidate hidden>
+    <label class="sr-only" for="newCategory">New category</label>
+    <input class="control" id="newCategory" maxlength="24" autocomplete="off" placeholder="New category name" aria-describedby="newCategoryError" />
+    <button type="submit" class="btn-primary" id="addCategoryBtn">Add</button>
+  </form>
+  <p class="err cat-add-error" id="newCategoryError" role="alert"></p>
+</dialog>
+
+<dialog class="sheet sheet-sm" id="deleteCategoryDialog" aria-labelledby="deleteCategoryTitle">
+  <div class="sheet-head">
+    <h2 id="deleteCategoryTitle">Delete category</h2>
+  </div>
+  <p class="sheet-body" id="deleteCategoryText"></p>
+  <div class="sheet-actions">
+    <button type="button" class="btn-ghost" id="deleteCategoryCancel">Cancel</button>
+    <button type="button" class="btn-primary" id="deleteCategoryConfirm">Continue</button>
+  </div>
+</dialog>
+
+<dialog class="sheet sheet-sm" id="moveEntriesDialog" aria-labelledby="moveEntriesTitle">
+  <div class="sheet-head">
+    <h2 id="moveEntriesTitle">Move entries</h2>
+  </div>
+  <p class="sheet-body" id="moveEntriesText"></p>
+  <div class="field">
+    <label for="moveEntriesTarget">Move to</label>
+    <div class="select-wrap">
+      <select class="control" id="moveEntriesTarget"></select>
+    </div>
+  </div>
+  <div class="sheet-actions">
+    <button type="button" class="btn-ghost" id="moveEntriesCancel">Cancel</button>
+    <button type="button" class="btn-primary" id="moveEntriesConfirm">Move and delete</button>
+  </div>
+</dialog>
 
 <p class="sr-only" id="live" aria-live="polite"></p>
 

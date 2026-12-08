@@ -10,8 +10,17 @@
 
   var STORAGE_KEY = "khata.expenses.v1";
   var BACKUP_KEY = "khata.expenses.corrupt";
+  var CATEGORY_KEY = "khata.categories.v1";
 
-  var CATEGORIES = ["Food", "Home", "Transport", "Bills", "Health", "Shopping", "Fun", "Other"];
+  /* Categories are user data now, so this is only the seed list. "Other" is
+     the repair target: it can never be deleted, and any expense pointing at a
+     category that no longer exists is reassigned to it rather than dropped. */
+  var DEFAULT_CATEGORIES = ["Food", "Home", "Transport", "Bills", "Health", "Shopping", "Fun", "Other"];
+  var FALLBACK_CATEGORY = "Other";
+  var MAX_CATEGORY_NAME = 24;
+  var MAX_CATEGORIES = 24;
+
+  var categories = DEFAULT_CATEGORIES.slice();
 
   var MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   var MONTHS_LONG = [
@@ -56,6 +65,61 @@
     var y = window.pageYOffset;
     node.focus({ preventScroll: true });
     window.scrollTo(x, y);
+  }
+
+  /* ---- categories ---- */
+
+  /* Trims, collapses runs of inner whitespace and caps the length. Returns null
+     when nothing usable is left, so callers get one obvious failure value. */
+  function normalizeCategoryName(raw) {
+    if (typeof raw !== "string") return null;
+
+    var name = raw
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (name === "") return null;
+    return name.slice(0, MAX_CATEGORY_NAME);
+  }
+
+  /* Case-insensitive so "food" cannot slip in beside "Food". */
+  function findCategoryIndex(name) {
+    var target = String(name).toLowerCase();
+    for (var i = 0; i < categories.length; i++) {
+      if (categories[i].toLowerCase() === target) return i;
+    }
+    return -1;
+  }
+
+  function ensureFallbackCategory(list) {
+    var hasFallback = false;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].toLowerCase() === FALLBACK_CATEGORY.toLowerCase()) hasFallback = true;
+    }
+    if (!hasFallback) list.push(FALLBACK_CATEGORY);
+    return list;
+  }
+
+  function normalizeCategoryList(raw) {
+    if (!Array.isArray(raw)) return DEFAULT_CATEGORIES.slice();
+
+    var seen = Object.create(null);
+    var out = [];
+
+    for (var i = 0; i < raw.length && out.length < MAX_CATEGORIES; i++) {
+      var name = normalizeCategoryName(raw[i]);
+      if (!name) continue;
+
+      var key = name.toLowerCase();
+      if (seen[key]) continue;
+
+      seen[key] = true;
+      out.push(name);
+    }
+
+    if (out.length === 0) return DEFAULT_CATEGORIES.slice();
+    return ensureFallbackCategory(out);
   }
 
   /* Dates stay as YYYY-MM-DD strings so no timezone shift can move a day. */
@@ -180,6 +244,7 @@
 
   var storage = (function () {
     var memory = [];
+    var memoryCategories = [];
     var usable = true;
 
     (function probe() {
@@ -192,32 +257,42 @@
       }
     })();
 
-    function normalize(raw) {
-      if (!raw || !Array.isArray(raw.expenses)) return [];
+    /* Repairs unknown categories to the fallback. Returns whether any repair
+       happened, so the caller can write the corrected list back once. */
+    function normalize(raw, knownCategories) {
+      if (!raw || !Array.isArray(raw.expenses)) return { list: [], repaired: false };
       var seen = Object.create(null);
       var out = [];
+      var repaired = false;
 
       for (var i = 0; i < raw.expenses.length; i++) {
         var item = raw.expenses[i];
         if (!item || typeof item !== "object") continue;
         if (typeof item.id !== "string" || seen[item.id]) continue;
         if (!isISODate(item.date)) continue;
-        if (CATEGORIES.indexOf(item.category) === -1) continue;
         if (typeof item.amountCents !== "number" || !isFinite(item.amountCents)) continue;
         if (item.amountCents <= 0 || item.amountCents > MAX_CENTS) continue;
+
+        /* A category that no longer exists is repaired, never a reason to drop
+           the entry — otherwise deleting a category would erase spending. */
+        var category = typeof item.category === "string" ? item.category : "";
+        if (knownCategories.indexOf(category) === -1) {
+          category = FALLBACK_CATEGORY;
+          repaired = true;
+        }
 
         seen[item.id] = true;
         out.push({
           id: item.id,
           date: item.date,
-          category: item.category,
+          category: category,
           amountCents: Math.round(item.amountCents),
           description: typeof item.description === "string" ? item.description.slice(0, 90) : "",
           createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
           updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
         });
       }
-      return out;
+      return { list: out, repaired: repaired };
     }
 
     return {
@@ -225,7 +300,7 @@
         return usable;
       },
 
-      load: function () {
+      load: function (knownCategories) {
         if (!usable) return { list: memory.slice(), problem: null };
         var raw;
         try {
@@ -236,7 +311,17 @@
         }
         if (raw === null) return { list: [], problem: null };
         try {
-          return { list: normalize(JSON.parse(raw)), problem: null };
+          var parsed = normalize(JSON.parse(raw), knownCategories);
+
+          /* If entries were pointing at categories that no longer exist, store
+             the corrected version so storage never holds dangling names. */
+          if (parsed.repaired) {
+            try {
+              window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, expenses: parsed.list }));
+            } catch (ignore) {}
+          }
+
+          return { list: parsed.list, problem: null };
         } catch (err) {
           try {
             window.localStorage.setItem(BACKUP_KEY, raw);
@@ -257,6 +342,33 @@
           return false;
         }
       },
+
+      loadCategories: function () {
+        if (!usable) return memoryCategories.slice();
+        var raw;
+        try {
+          raw = window.localStorage.getItem(CATEGORY_KEY);
+        } catch (err) {
+          return memoryCategories.slice();
+        }
+        if (raw === null) return DEFAULT_CATEGORIES.slice();
+        try {
+          return normalizeCategoryList(JSON.parse(raw));
+        } catch (err) {
+          return DEFAULT_CATEGORIES.slice();
+        }
+      },
+
+      saveCategories: function (list) {
+        memoryCategories = list.slice();
+        if (!usable) return false;
+        try {
+          window.localStorage.setItem(CATEGORY_KEY, JSON.stringify(list));
+          return true;
+        } catch (err) {
+          return false;
+        }
+      },
     };
   })();
 
@@ -266,7 +378,7 @@
 
   var expenses = [];
   var filters = { category: "all", from: "", to: "", minCents: null, maxCents: null };
-  var ui = { editingId: null, pendingDeleteId: null, period: "month" };
+  var ui = { editingId: null, pendingDeleteId: null, period: "month", pendingCategoryDelete: null };
 
   /* The summary bars grow from zero once, on first paint. Every later render
      (tab click, filter change, save) sets them directly — otherwise the whole
@@ -323,6 +435,27 @@
     dom.live = $("#live");
     dom.banner = $("#banner");
     dom.bannerText = $("#bannerText");
+
+    dom.manageCategories = $("#manageCategories");
+    dom.categoryDialog = $("#categoryDialog");
+    dom.categoryDialogTitle = $("#categoryDialogTitle");
+    dom.categoryDialogClose = $("#categoryDialogClose");
+    dom.showAddCategory = $("#showAddCategory");
+    dom.categoryList = $("#categoryList");
+    dom.categoryForm = $("#categoryForm");
+    dom.newCategory = $("#newCategory");
+    dom.newCategoryError = $("#newCategoryError");
+
+    dom.deleteCategoryDialog = $("#deleteCategoryDialog");
+    dom.deleteCategoryText = $("#deleteCategoryText");
+    dom.deleteCategoryCancel = $("#deleteCategoryCancel");
+    dom.deleteCategoryConfirm = $("#deleteCategoryConfirm");
+
+    dom.moveEntriesDialog = $("#moveEntriesDialog");
+    dom.moveEntriesText = $("#moveEntriesText");
+    dom.moveEntriesTarget = $("#moveEntriesTarget");
+    dom.moveEntriesCancel = $("#moveEntriesCancel");
+    dom.moveEntriesConfirm = $("#moveEntriesConfirm");
   }
 
   /* ------------------------------------------------------------------ */
@@ -836,7 +969,7 @@
 
     dom.expAmount.value = "";
     dom.expDate.value = todayISO();
-    dom.expCategory.value = CATEGORIES[0];
+    dom.expCategory.value = categories[0];
     dom.expDescription.value = "";
 
     dom.formTitle.textContent = "New line";
@@ -957,6 +1090,279 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Categories                                                          */
+  /* ------------------------------------------------------------------ */
+
+  function persistCategories() {
+    if (!storage.saveCategories(categories)) {
+      showBanner("Changes can't be saved in this browser — they'll last for this session only.");
+    }
+  }
+
+  function countInCategory(name) {
+    var n = 0;
+    for (var i = 0; i < expenses.length; i++) {
+      if (expenses[i].category === name) n += 1;
+    }
+    return n;
+  }
+
+  function rebuildCategorySelects() {
+    var formValue = dom.expCategory.value;
+    var filterValue = dom.filterCategory.value;
+
+    dom.expCategory.textContent = "";
+    dom.filterCategory.textContent = "";
+
+    var allOpt = el("option", null, "All categories");
+    allOpt.value = "all";
+    dom.filterCategory.appendChild(allOpt);
+
+    categories.forEach(function (name) {
+      var filterOpt = el("option", null, name);
+      filterOpt.value = name;
+      dom.filterCategory.appendChild(filterOpt);
+
+      var formOpt = el("option", null, name);
+      formOpt.value = name;
+      dom.expCategory.appendChild(formOpt);
+    });
+
+    /* Restore what was selected only if it still exists; otherwise fall back
+       rather than leaving a select pointed at a removed option. */
+    dom.filterCategory.value = findCategoryIndex(filterValue) !== -1 ? filterValue : "all";
+
+    var formTarget = findCategoryIndex(formValue) !== -1 ? formValue : FALLBACK_CATEGORY;
+    if (findCategoryIndex(formTarget) === -1) formTarget = categories[0];
+    dom.expCategory.value = formTarget;
+  }
+
+  function addCategory(rawName) {
+    var name = normalizeCategoryName(rawName);
+
+    if (!name) {
+      dom.newCategoryError.textContent = "Enter a category name.";
+      dom.newCategory.setAttribute("aria-invalid", "true");
+      dom.newCategory.focus();
+      return false;
+    }
+
+    if (findCategoryIndex(name) !== -1) {
+      dom.newCategoryError.textContent = "That category already exists.";
+      dom.newCategory.setAttribute("aria-invalid", "true");
+      dom.newCategory.focus();
+      return false;
+    }
+
+    if (categories.length >= MAX_CATEGORIES) {
+      dom.newCategoryError.textContent = "That's the most categories you can have.";
+      dom.newCategory.setAttribute("aria-invalid", "true");
+      dom.newCategory.focus();
+      return false;
+    }
+
+    categories.push(name);
+    persistCategories();
+    rebuildCategorySelects();
+
+    dom.newCategory.value = "";
+    dom.newCategory.removeAttribute("aria-invalid");
+    dom.newCategoryError.textContent = "";
+
+    dom.expCategory.value = name;
+    renderCategoryList();
+    announce("Category added: " + name + ".");
+    setAddFormOpen(false);
+    dom.showAddCategory.focus();
+    return true;
+  }
+
+  /* Deleting always asks first, but the question depends on what is at stake.
+     A category with entries needs a destination for them; an empty one only
+     needs a plain confirmation, so it skips the move step entirely. */
+  function askDeleteCategory(name) {
+    var index = findCategoryIndex(name);
+    if (index === -1 || name === FALLBACK_CATEGORY) return;
+
+    ui.pendingCategoryDelete = categories[index];
+
+    var count = countInCategory(ui.pendingCategoryDelete);
+
+    if (count === 0) {
+      dom.deleteCategoryText.textContent =
+        "This category has no expenses. Are you sure you want to delete \u201C" +
+        ui.pendingCategoryDelete + "\u201D?";
+      dom.deleteCategoryConfirm.textContent = "Delete";
+    } else {
+      dom.deleteCategoryText.textContent =
+        "Delete \u201C" + ui.pendingCategoryDelete + "\u201D? Its " + count +
+        (count === 1 ? " entry" : " entries") + " will move to another category.";
+      dom.deleteCategoryConfirm.textContent = "Continue";
+    }
+
+    dom.deleteCategoryDialog.showModal();
+    dom.deleteCategoryConfirm.focus();
+  }
+
+  /* Only called for a category that actually has entries. */
+  function askMoveTargets() {
+    var name = ui.pendingCategoryDelete;
+    if (!name) return;
+
+    dom.deleteCategoryDialog.close();
+
+    var count = countInCategory(name);
+
+    /* Everything except the category being removed is a valid destination. */
+    dom.moveEntriesTarget.textContent = "";
+    categories.forEach(function (c) {
+      if (c === name) return;
+      var opt = el("option", null, c);
+      opt.value = c;
+      dom.moveEntriesTarget.appendChild(opt);
+    });
+    dom.moveEntriesTarget.value = FALLBACK_CATEGORY;
+
+    dom.moveEntriesText.textContent =
+      count + (count === 1 ? " entry" : " entries") + " from \u201C" + name +
+      "\u201D will move to:";
+
+    dom.moveEntriesDialog.showModal();
+    dom.moveEntriesTarget.focus();
+  }
+
+  /* Reassigns entries (when there is a destination) and removes the category.
+     `target` is null for an empty category, which leaves the expense list
+     untouched. */
+  function completeCategoryDelete(target) {
+    var name = ui.pendingCategoryDelete;
+    if (!name) return;
+
+    var index = findCategoryIndex(name);
+    if (index === -1) return;
+
+    var canonical = categories[index];
+    var moved = 0;
+
+    if (target) {
+      if (findCategoryIndex(target) === -1) target = FALLBACK_CATEGORY;
+
+      expenses.forEach(function (item) {
+        if (item.category === canonical) {
+          item.category = target;
+          item.updatedAt = new Date().toISOString();
+          moved += 1;
+        }
+      });
+    }
+
+    categories.splice(index, 1);
+    persistCategories();
+    if (moved > 0) persist();
+
+    /* The filter may be pointing at the category that just disappeared. */
+    if (filters.category === canonical) filters.category = "all";
+
+    ui.pendingCategoryDelete = null;
+    dom.moveEntriesDialog.close();
+    dom.deleteCategoryDialog.close();
+
+    rebuildCategorySelects();
+    renderCategoryList();
+    render();
+
+    announce(
+      moved > 0
+        ? canonical + " removed. " + moved + (moved === 1 ? " entry" : " entries") + " moved to " + target + "."
+        : canonical + " removed."
+    );
+  }
+
+  function renderCategoryList() {
+    dom.categoryList.textContent = "";
+    var frag = document.createDocumentFragment();
+
+    categories.forEach(function (name) {
+      var li = el("li", "cat-row");
+      li.dataset.name = name;
+
+      var label = el("span", "cat-name", name);
+      li.appendChild(label);
+
+      var count = countInCategory(name);
+      var meta = el("span", "cat-count", count === 1 ? "1 entry" : count + " entries");
+      li.appendChild(meta);
+
+      var actions = el("div", "cat-actions");
+
+      if (name === FALLBACK_CATEGORY) {
+        actions.appendChild(el("span", "cat-locked", "Default"));
+      } else {
+        var remove = el("button", "row-btn delete");
+        remove.type = "button";
+        remove.dataset.action = "remove";
+        remove.title = "Delete " + name;
+        remove.setAttribute("aria-label", "Delete " + name);
+
+        var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", "0 0 16 16");
+        svg.setAttribute("width", "13");
+        svg.setAttribute("height", "13");
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", "1.3");
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        svg.setAttribute("aria-hidden", "true");
+
+        var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", "M2.5 4.3h11M6.4 4.3V2.6h3.2v1.7M4.3 4.3l.6 9h6.2l.6-9");
+        svg.appendChild(path);
+        remove.appendChild(svg);
+        actions.appendChild(remove);
+      }
+
+      li.appendChild(actions);
+      frag.appendChild(li);
+    });
+
+    dom.categoryList.appendChild(frag);
+  }
+
+  /* The add form sits behind a "+" so the list gets the full height by default.
+     On a short window that is the difference between seeing categories and
+     seeing nothing but the form. */
+  function setAddFormOpen(open) {
+    dom.categoryForm.hidden = !open;
+    dom.showAddCategory.setAttribute("aria-expanded", open ? "true" : "false");
+
+    if (open) {
+      dom.newCategory.focus();
+    }
+  }
+
+  function openCategoryDialog() {
+    if (!dom.categoryDialog || typeof dom.categoryDialog.showModal !== "function") return;
+
+    ui.pendingCategoryDelete = null;
+    dom.newCategory.value = "";
+    dom.newCategory.removeAttribute("aria-invalid");
+    dom.newCategoryError.textContent = "";
+    setAddFormOpen(false);
+    renderCategoryList();
+
+    dom.categoryDialog.showModal();
+
+    /* Focus the list rather than the form, since the form now starts closed. */
+    dom.categoryDialogClose.focus();
+  }
+
+  function closeCategoryDialog() {
+    if (!dom.categoryDialog || dom.categoryDialog.open === false) return;
+    dom.categoryDialog.close();
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Filter handlers                                                     */
   /* ------------------------------------------------------------------ */
 
@@ -1051,6 +1457,12 @@
     { category: "Fun", note: "Books", min: 50000, max: 120000 },
   ];
 
+  /* Demo rows name their own categories, but the reader may have deleted some
+     of them. Anything missing falls back rather than seeding a phantom label. */
+  function demoSafeCategory(name) {
+    return findCategoryIndex(name) === -1 ? FALLBACK_CATEGORY : name;
+  }
+
   function demoExpenses() {
     var today = new Date();
     var cutoff = toISO(today);
@@ -1070,14 +1482,22 @@
       var elapsed = isCurrentMonth ? today.getDate() : lastDay;
       var scale = isCurrentMonth ? elapsed / lastDay : 1;
 
-      var rows = DEMO_MONTH.slice();
+      var rows = DEMO_MONTH.map(function (row) {
+        return {
+          day: row.day,
+          category: demoSafeCategory(row.category),
+          min: row.min,
+          max: row.max,
+          note: row.note,
+        };
+      });
 
       /* Two rotating extras keep the category mix from looking cloned. */
       var extraA = DEMO_EXTRAS[seed % DEMO_EXTRAS.length];
       var extraB = DEMO_EXTRAS[(seed >>> 5) % DEMO_EXTRAS.length];
-      rows.push({ day: 8, category: extraA.category, min: extraA.min, max: extraA.max, note: extraA.note });
+      rows.push({ day: 8, category: demoSafeCategory(extraA.category), min: extraA.min, max: extraA.max, note: extraA.note });
       if (extraB !== extraA) {
-        rows.push({ day: 22, category: extraB.category, min: extraB.min, max: extraB.max, note: extraB.note });
+        rows.push({ day: 22, category: demoSafeCategory(extraB.category), min: extraB.min, max: extraB.max, note: extraB.note });
       }
 
       rows.forEach(function (row, i) {
@@ -1162,26 +1582,6 @@
   /* Wiring                                                              */
   /* ------------------------------------------------------------------ */
 
-  function populateSelects() {
-    var all = [{ value: "all", label: "All categories" }].concat(
-      CATEGORIES.map(function (c) {
-        return { value: c, label: c };
-      })
-    );
-
-    all.forEach(function (entry) {
-      var opt = el("option", null, entry.label);
-      opt.value = entry.value;
-      dom.filterCategory.appendChild(opt);
-    });
-
-    CATEGORIES.forEach(function (c) {
-      var opt = el("option", null, c);
-      opt.value = c;
-      dom.expCategory.appendChild(opt);
-    });
-  }
-
   function openFilters(open) {
     dom.filterPanel.hidden = !open;
     dom.filterToggle.setAttribute("aria-expanded", open ? "true" : "false");
@@ -1227,6 +1627,93 @@
 
     dom.expDate.addEventListener("change", function () {
       if (isISODate(this.value)) setFieldError(this, $("#dateError"), "");
+    });
+
+    /* ---- categories ---- */
+    dom.manageCategories.addEventListener("click", openCategoryDialog);
+    dom.categoryDialogClose.addEventListener("click", closeCategoryDialog);
+
+    dom.showAddCategory.addEventListener("click", function () {
+      setAddFormOpen(dom.categoryForm.hidden);
+    });
+
+    dom.categoryForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      addCategory(dom.newCategory.value);
+    });
+
+    dom.newCategory.addEventListener("input", function () {
+      if (dom.newCategoryError.textContent !== "") {
+        dom.newCategoryError.textContent = "";
+        dom.newCategory.removeAttribute("aria-invalid");
+      }
+    });
+
+    /* A click that lands on the dialog element itself is a backdrop click;
+       clicks on its children are ordinary interaction. */
+    dom.categoryDialog.addEventListener("click", function (event) {
+      if (event.target === dom.categoryDialog) closeCategoryDialog();
+    });
+
+    dom.categoryList.addEventListener("click", function (event) {
+      var row = event.target.closest(".cat-row");
+      if (!row) return;
+
+      var actionBtn = event.target.closest("[data-action]");
+      if (!actionBtn) return;
+
+      if (actionBtn.dataset.action === "remove") {
+        askDeleteCategory(row.dataset.name);
+      }
+    });
+
+    /* ---- delete approval ---- */
+    dom.deleteCategoryCancel.addEventListener("click", function () {
+      ui.pendingCategoryDelete = null;
+      dom.deleteCategoryDialog.close();
+    });
+
+    /* Only a category that holds entries needs a destination. An empty one is
+       deleted straight from the confirmation. */
+    dom.deleteCategoryConfirm.addEventListener("click", function () {
+      var name = ui.pendingCategoryDelete;
+      if (!name) return;
+
+      if (countInCategory(name) === 0) {
+        completeCategoryDelete(null);
+        return;
+      }
+
+      askMoveTargets();
+    });
+
+    /* Backdrop clicks dismiss, same as the category sheet. */
+    dom.deleteCategoryDialog.addEventListener("click", function (event) {
+      if (event.target === dom.deleteCategoryDialog) {
+        ui.pendingCategoryDelete = null;
+        dom.deleteCategoryDialog.close();
+      }
+    });
+
+    /* ---- where to move ---- */
+    dom.moveEntriesCancel.addEventListener("click", function () {
+      ui.pendingCategoryDelete = null;
+      dom.moveEntriesDialog.close();
+      openCategoryDialog();
+    });
+
+    /* Read the destination here: used directly as a listener, this would be
+       handed the click event as its argument. */
+    dom.moveEntriesConfirm.addEventListener("click", function () {
+      completeCategoryDelete(dom.moveEntriesTarget.value);
+    });
+
+    dom.moveEntriesDialog.addEventListener("click", function (event) {
+      if (event.target === dom.moveEntriesDialog) {
+        ui.pendingCategoryDelete = null;
+        dom.moveEntriesDialog.close();
+        openCategoryDialog();
+      }
     });
 
     /* ---- period ---- */
@@ -1349,6 +1836,14 @@
     document.addEventListener("keydown", function (event) {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
+      /* Any open modal owns its keys; its Escape must not reset an expense
+         edit sitting behind it. */
+      var modalOpen =
+        (dom.categoryDialog && dom.categoryDialog.open) ||
+        (dom.deleteCategoryDialog && dom.deleteCategoryDialog.open) ||
+        (dom.moveEntriesDialog && dom.moveEntriesDialog.open);
+      if (modalOpen) return;
+
       var tag = (event.target.tagName || "").toLowerCase();
       var typing = tag === "input" || tag === "select" || tag === "textarea" || event.target.isContentEditable;
 
@@ -1380,11 +1875,16 @@
 
   function boot() {
     cacheDom();
-    populateSelects();
+
+    /* Categories load first: the expense normalizer needs them to decide which
+       stored category names are still valid. */
+    categories = storage.loadCategories();
+    rebuildCategorySelects();
+
     bindEvents();
     applyPeriod("month");
 
-    var result = storage.load();
+    var result = storage.load(categories);
     expenses = result.list;
 
     resetForm();
