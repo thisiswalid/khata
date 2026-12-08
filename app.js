@@ -48,6 +48,16 @@
     return "e" + Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
   }
 
+  /* Focusing an input normally scrolls it into view. After saving, that yanks
+     the page back to the form from wherever the reader had scrolled to, which
+     reads as the whole layout jumping. Pin the scroll position across it. */
+  function focusWithoutScroll(node) {
+    var x = window.pageXOffset;
+    var y = window.pageYOffset;
+    node.focus({ preventScroll: true });
+    window.scrollTo(x, y);
+  }
+
   /* Dates stay as YYYY-MM-DD strings so no timezone shift can move a day. */
 
   function todayISO() {
@@ -257,6 +267,11 @@
   var expenses = [];
   var filters = { category: "all", from: "", to: "", minCents: null, maxCents: null };
   var ui = { editingId: null, pendingDeleteId: null, period: "month" };
+
+  /* The summary bars grow from zero once, on first paint. Every later render
+     (tab click, filter change, save) sets them directly — otherwise the whole
+     summary column flashes back to empty on each interaction. */
+  var animateBars = true;
 
   var dom = {};
 
@@ -474,14 +489,24 @@
 
     dom.breakdownList.appendChild(frag);
 
-    /* Lay out the 0-width state first, otherwise the browser coalesces both
-       styles into the first paint and the bars never appear to grow. */
-    void dom.breakdownList.offsetWidth;
-    requestAnimationFrame(function () {
-      Array.prototype.forEach.call(dom.breakdownList.querySelectorAll(".bd-bar"), function (bar, i) {
-        bar.style.transitionDelay = Math.min(i * 45, 270) + "ms";
-        bar.style.width = bar.dataset.width + "%";
+    var bars = dom.breakdownList.querySelectorAll(".bd-bar");
+
+    if (animateBars) {
+      /* Lay out the 0-width state first, otherwise the browser coalesces both
+         styles into the first paint and the bars never appear to grow. */
+      void dom.breakdownList.offsetWidth;
+      requestAnimationFrame(function () {
+        Array.prototype.forEach.call(bars, function (bar, i) {
+          bar.style.transitionDelay = Math.min(i * 45, 270) + "ms";
+          bar.style.width = bar.dataset.width + "%";
+        });
       });
+      return;
+    }
+
+    Array.prototype.forEach.call(bars, function (bar) {
+      bar.style.transition = "none";
+      bar.style.width = bar.dataset.width + "%";
     });
   }
 
@@ -523,12 +548,22 @@
       dom.trendBars.appendChild(col);
     });
 
-    void dom.trendBars.offsetWidth;
-    requestAnimationFrame(function () {
-      Array.prototype.forEach.call(dom.trendBars.querySelectorAll(".trend-bar"), function (bar, i) {
-        bar.style.transitionDelay = i * 35 + "ms";
-        bar.style.height = bar.dataset.height + "%";
+    var bars = dom.trendBars.querySelectorAll(".trend-bar");
+
+    if (animateBars) {
+      void dom.trendBars.offsetWidth;
+      requestAnimationFrame(function () {
+        Array.prototype.forEach.call(bars, function (bar, i) {
+          bar.style.transitionDelay = i * 35 + "ms";
+          bar.style.height = bar.dataset.height + "%";
+        });
       });
+      return;
+    }
+
+    Array.prototype.forEach.call(bars, function (bar) {
+      bar.style.transition = "none";
+      bar.style.height = bar.dataset.height + "%";
     });
   }
 
@@ -749,6 +784,10 @@
       return true;
     });
     renderTrend(trendScope);
+
+    /* Both bar sets read the flag above, so it is cleared once here rather
+       than inside either renderer — otherwise only the first would animate. */
+    animateBars = false;
   }
 
   function announce(message) {
@@ -829,8 +868,11 @@
     dom.deleteConfirm.hidden = true;
 
     clearErrors();
+
+    /* scrollIntoView owns the movement here; let it do it alone so focus does
+       not snap the page instantly first and fight the smooth scroll. */
     dom.form.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    dom.expAmount.focus();
+    dom.expAmount.focus({ preventScroll: true });
     dom.expAmount.select();
   }
 
@@ -889,7 +931,7 @@
     persist();
     resetForm();
     render();
-    dom.expAmount.focus();
+    focusWithoutScroll(dom.expAmount);
   }
 
   function deleteExpense(id) {
@@ -1157,7 +1199,7 @@
     dom.cancelEdit.addEventListener("click", function () {
       resetForm();
       render();
-      dom.expAmount.focus();
+      focusWithoutScroll(dom.expAmount);
     });
 
     dom.deleteLine.addEventListener("click", function () {
@@ -1176,7 +1218,7 @@
       if (!ui.editingId) return;
       deleteExpense(ui.editingId);
       render();
-      dom.expAmount.focus();
+      focusWithoutScroll(dom.expAmount);
     });
 
     dom.expAmount.addEventListener("input", function () {
